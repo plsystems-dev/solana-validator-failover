@@ -10,6 +10,7 @@ import (
 	"github.com/charmbracelet/log"
 	"github.com/quic-go/quic-go"
 	"github.com/sol-strategies/solana-validator-failover/internal/hooks"
+	"github.com/sol-strategies/solana-validator-failover/internal/logging"
 	"github.com/sol-strategies/solana-validator-failover/internal/style"
 	pkgconstants "github.com/sol-strategies/solana-validator-failover/pkg/constants"
 )
@@ -71,12 +72,12 @@ func (s *Stream) GetErrorMessage() string {
 
 // SetErrorMessage sets the error message
 func (s *Stream) SetErrorMessage(errorMessage string) {
-	s.message.ErrorMessage = errorMessage
+	s.message.ErrorMessage = logging.Redact(errorMessage)
 }
 
 // SetErrorMessagef sets the error message with a formatted string
 func (s *Stream) SetErrorMessagef(format string, a ...any) {
-	s.message.ErrorMessage = fmt.Sprintf(format, a...)
+	s.SetErrorMessage(fmt.Sprintf(format, a...))
 }
 
 // LogErrorWithSetMessagef logs an error with a formatted string and sets the error message
@@ -317,7 +318,7 @@ func (s *Stream) ConfirmFailover(failoverHooks hooks.FailoverHooks, rollback hoo
 		return err
 	}
 
-	fmt.Print(style.RenderMessageString(strings.TrimLeft(rendered, "\n")))
+	fmt.Print(style.RenderMessageString(logging.Redact(strings.TrimLeft(rendered, "\n"))))
 	fmt.Println()
 
 	if autoConfirm {

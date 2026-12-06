@@ -3,6 +3,7 @@ package solanavalidatorfailover
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/charmbracelet/log"
 	appLogging "github.com/sol-strategies/solana-validator-failover/internal/logging"
+	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -79,4 +81,22 @@ func TestRemovedTransferAndTowerFlags(t *testing.T) {
 		require.ErrorContains(t, runCmd.ParseFlags([]string{"--" + flag}), "unknown flag")
 	}
 	runCmd.Flags().VisitAll(func(flag *pflag.Flag) { require.NotContains(t, flag.Name, "tower") })
+}
+
+func TestRootAndCobraErrorsRedactProviderCredentials(t *testing.T) {
+	require.IsType(t, &appLogging.RedactingWriter{}, rootCmd.ErrOrStderr())
+	var output bytes.Buffer
+	command := &cobra.Command{Use: "redaction-test", RunE: func(*cobra.Command, []string) error {
+		return fmt.Errorf("HTTP429: https://user:password@rpc.example/path-secret?api-key=query-secret&second=second-secret")
+	}}
+	command.SetErr(appLogging.NewRedactingWriter(&output))
+	command.SetOut(&output)
+	command.SetArgs(nil)
+	err := command.Execute()
+	require.Error(t, err)
+	require.Contains(t, output.String(), "HTTP429")
+	require.Contains(t, output.String(), "rpc.example")
+	for _, secret := range []string{"user:", "password", "path-secret", "query-secret", "second-secret"} {
+		require.NotContains(t, output.String(), secret)
+	}
 }

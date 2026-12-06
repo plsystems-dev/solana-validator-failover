@@ -29,6 +29,9 @@ import (
 
 // FailoverParams are the parameters for running a failover
 type FailoverParams struct {
+	RequireDryRun         bool
+	TransitionJournal     *failover.TransitionJournal
+	DeferConfirmation     bool
 	NotADrill             bool
 	NoWaitForHealthy      bool
 	NoMinTimeToLeaderSlot bool
@@ -955,6 +958,8 @@ func (v *Validator) makeActive(params FailoverParams) (err error) {
 
 	// create a QUIC server that listens for the active node to connect and decide what to do
 	failoverServer, err := failover.NewServerFromConfig(failover.ServerConfig{
+		TransitionJournal: params.TransitionJournal,
+		DeferConfirmation: params.DeferConfirmation,
 		Port:              v.FailoverServerConfig.Port,
 		HeartbeatInterval: v.FailoverServerConfig.HeartbeatInterval,
 		StreamTimeout:     v.FailoverServerConfig.StreamTimeout,
@@ -1036,6 +1041,9 @@ func (v *Validator) makePassive(params FailoverParams) (err error) {
 
 	// connect to the passive peer and follow its lead to handover as active
 	failoverClient, err := failover.NewClientFromConfig(failover.ClientConfig{
+		RequireDryRun:                  params.RequireDryRun,
+		TransitionJournal:              params.TransitionJournal,
+		DeferConfirmation:              params.DeferConfirmation,
 		ServerName:                     selectedPassivePeer.Name,
 		ServerAddress:                  selectedPassivePeer.Address,
 		MinTimeToLeaderSlot:            params.MinTimeToLeaderSlot,

@@ -45,6 +45,8 @@ type ClientInterface interface {
 	GetCurrentSlotContextWithCommitment(context.Context, rpc.CommitmentType) (uint64, error)
 	// GetCurrentSlot returns the current slot
 	GetCurrentSlot() (slot uint64, err error)
+	GetLocalSlot(context.Context) (uint64, error)
+	GetTimeToNextLeaderSlotForPubkeyContext(context.Context, solanago.PublicKey) (bool, time.Duration, error)
 	// GetTimeToNextLeaderSlotForPubkey returns the time to the next leader slot for the given pubkey
 	GetTimeToNextLeaderSlotForPubkey(pubkey solanago.PublicKey) (isOnLeaderSchedule bool, timeToNextLeaderSlot time.Duration, err error)
 	// GetLocalNodeHealth returns the health of the local node
@@ -301,31 +303,39 @@ func (c *Client) GetVoteAccountState(ctx context.Context, votePubkey string, loc
 	if err != nil {
 		return nil, fmt.Errorf("invalid vote account pubkey %q: %w", votePubkey, err)
 	}
-	getVoteAccounts := func() (*rpc.GetVoteAccountsResult, error) {
-		if local {
-			return c.localRPCClient.GetVoteAccounts(ctx, &rpc.GetVoteAccountsOpts{
-				Commitment: commitment,
-				VotePubkey: &votePubkeyValue,
-			})
+	lookup := func(attempt context.Context, client RPCClientInterface) (*rpc.VoteAccountsResult, error) {
+		accounts, err := client.GetVoteAccounts(attempt, &rpc.GetVoteAccountsOpts{Commitment: commitment, VotePubkey: &votePubkeyValue})
+		if voteAccountsUnsupported(err) {
+			return binaryVoteAccountState(attempt, client, votePubkeyValue, commitment)
 		}
-		return c.networkGetVoteAccounts(ctx, &rpc.GetVoteAccountsOpts{
-			Commitment: commitment,
-			VotePubkey: &votePubkeyValue,
-		})
-	}
-	accounts, err := getVoteAccounts()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get vote accounts: %w", err)
-	}
-	if accounts == nil {
-		return nil, fmt.Errorf("vote account RPC returned no result")
-	}
-	for _, account := range append(accounts.Current, accounts.Delinquent...) {
-		if account.VotePubkey.String() == votePubkey {
-			return &account, nil
+		if err != nil {
+			return nil, err
 		}
+		if accounts == nil {
+			return nil, fmt.Errorf("vote account RPC returned no result")
+		}
+		for _, account := range append(accounts.Current, accounts.Delinquent...) {
+			if account.VotePubkey == votePubkeyValue {
+				return &account, nil
+			}
+		}
+		return nil, fmt.Errorf("vote account not found: %s", votePubkey)
 	}
-	return nil, fmt.Errorf("vote account not found: %s", votePubkey)
+	if local {
+		return lookup(ctx, c.localRPCClient)
+	}
+	var errs []error
+	clients := c.networkClients()
+	for i, client := range clients {
+		attempt, cancel := networkRPCAttemptContext(ctx, len(clients)-i)
+		result, err := lookup(attempt, client)
+		cancel()
+		if err == nil {
+			return result, nil
+		}
+		errs = append(errs, fmt.Errorf("endpoint %d: %w", i+1, err))
+	}
+	return nil, networkExhaustedError("vote account", errs)
 }
 
 // NodeFromIP returns a Node from an IP address
@@ -532,9 +542,16 @@ func findGossipNodeFromIPWithExpectedPubkey(nodes []*rpc.GetClusterNodesResult, 
 	return nil, firstMatch
 }
 
-// GetCurrentSlot returns the current slot
+// GetCurrentSlot reads the local validator for handoff slot-boundary timing.
+// Independent voting evidence uses GetCurrentSlotContextWithCommitment instead.
 func (c *Client) GetCurrentSlot() (slot uint64, err error) {
-	slot, err = c.networkGetSlot(context.Background(), rpc.CommitmentConfirmed)
+	return c.GetLocalSlot(context.Background())
+}
+
+func (c *Client) GetLocalSlot(parent context.Context) (slot uint64, err error) {
+	ctx, cancel := context.WithTimeout(parent, networkRPCAttemptTimeout)
+	defer cancel()
+	slot, err = c.localRPCClient.GetSlot(ctx, rpc.CommitmentConfirmed)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get slot: %w", err)
 	}
@@ -543,8 +560,14 @@ func (c *Client) GetCurrentSlot() (slot uint64, err error) {
 
 // GetTimeToNextLeaderSlotForPubkey returns the time to the next leader slot for the given pubkey
 func (c *Client) GetTimeToNextLeaderSlotForPubkey(pubkey solanago.PublicKey) (isOnLeaderSchedule bool, timeToNextLeaderSlot time.Duration, err error) {
+	return c.GetTimeToNextLeaderSlotForPubkeyContext(context.Background(), pubkey)
+}
+
+// GetTimeToNextLeaderSlotForPubkeyContext uses the upstream leader schedule
+// calculation, with cancellation propagated through every RPC request.
+func (c *Client) GetTimeToNextLeaderSlotForPubkeyContext(ctx context.Context, pubkey solanago.PublicKey) (isOnLeaderSchedule bool, timeToNextLeaderSlot time.Duration, err error) {
 	// get epoch information, includes the current slot (absolute slot) and its offset from the first slot of the epoch
-	epochInfo, err := c.networkGetEpochInfo(context.Background(), rpc.CommitmentConfirmed)
+	epochInfo, err := c.networkGetEpochInfo(ctx, rpc.CommitmentConfirmed)
 	if err != nil {
 		return false, time.Duration(0), fmt.Errorf("failed to get epoch info: %w", err)
 	}
@@ -557,7 +580,7 @@ func (c *Client) GetTimeToNextLeaderSlotForPubkey(pubkey solanago.PublicKey) (is
 
 	// get the leader schedule - returns a map of pubkey:[]uint64 - where values are a slice of slot indexes
 	// relaative to the first slot of epochInfo result
-	leaderSchedule, err := c.networkGetLeaderSchedule(context.Background())
+	leaderSchedule, err := c.networkGetLeaderSchedule(ctx)
 	if err != nil {
 		return false, time.Duration(0), fmt.Errorf("failed to get leader schedule: %w", err)
 	}

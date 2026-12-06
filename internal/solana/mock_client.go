@@ -319,3 +319,16 @@ func (m *MockClient) WithGetSlotContext(fn func(context.Context, rpc.CommitmentT
 	m.getSlotContext = fn
 	return m
 }
+
+func (m *MockClient) GetLocalSlot(ctx context.Context) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return m.GetCurrentSlot()
+}
+func (m *MockClient) GetTimeToNextLeaderSlotForPubkeyContext(ctx context.Context, pubkey solana.PublicKey) (bool, time.Duration, error) {
+	if err := ctx.Err(); err != nil {
+		return false, 0, err
+	}
+	return m.GetTimeToNextLeaderSlotForPubkey(pubkey)
+}

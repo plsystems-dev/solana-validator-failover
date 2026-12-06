@@ -14,6 +14,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/sol-strategies/solana-validator-failover/internal/constants"
 	"github.com/sol-strategies/solana-validator-failover/internal/hooks"
+	"github.com/sol-strategies/solana-validator-failover/internal/logging"
 	"github.com/sol-strategies/solana-validator-failover/internal/solana"
 	"github.com/sol-strategies/solana-validator-failover/internal/style"
 	"github.com/sol-strategies/solana-validator-failover/internal/utils"
@@ -22,6 +23,9 @@ import (
 
 // ServerConfig is the configuration for the failover server
 type ServerConfig struct {
+	TransitionJournal *TransitionJournal
+	DeferConfirmation bool
+
 	Port              int
 	HeartbeatInterval string
 	StreamTimeout     string
@@ -43,6 +47,9 @@ type ServerConfig struct {
 
 // Server is the failover server - run by the passive node
 type Server struct {
+	transitionJournal *TransitionJournal
+	deferConfirmation bool
+
 	port                int
 	listenAddr          string
 	tlsConfig           *tls.Config
@@ -90,6 +97,8 @@ func NewServerFromConfig(config ServerConfig) (*Server, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	s := &Server{
+		transitionJournal:   config.TransitionJournal,
+		deferConfirmation:   config.DeferConfirmation,
 		port:                config.Port,
 		tlsConfig:           serverTLSConfig,
 		mtlsEnabled:         mtlsEnabled,
@@ -633,7 +642,16 @@ func (s *Server) handleFailoverStream(stream *quic.Stream) {
 
 	s.failoverStream.SetPassiveNodeSetIdentityStartTime()
 
-	err = utils.RunIdentityCommand(s.failoverStream.GetPassiveNodeInfo().SetIdentityCommand, s.isDryRunFailover, s.logger.GetLevel() <= log.DebugLevel)
+	if !s.isDryRunFailover {
+		if err := s.transitionJournal.BeginIdentity(s.failoverStream.GetPassiveNodeInfo().Identities.Active.PubKey()); err != nil {
+			s.failoverStream.SetErrorMessagef("cannot persist destination identity intent: %v", err)
+			_ = s.failoverStream.Encode()
+			return
+		}
+	}
+	commandCtx, commandCancel := context.WithTimeout(s.ctx, handoffTimeout(s.handoffTimeout))
+	err = utils.RunIdentityCommandContext(commandCtx, s.failoverStream.GetPassiveNodeInfo().SetIdentityCommand, s.isDryRunFailover, s.logger.GetLevel() <= log.DebugLevel)
+	commandCancel()
 	if err != nil {
 		s.logger.Error(fmt.Sprintf("failed to set identity to active with command: %s", s.failoverStream.GetPassiveNodeInfo().SetIdentityCommand), "err", err)
 		// Activation may have signed votes even if the command failed. Reusing
@@ -673,18 +691,28 @@ func (s *Server) handleFailoverStream(stream *quic.Stream) {
 		}
 	}
 
+	if !s.isDryRunFailover {
+		if err := s.transitionJournal.Mark("activated"); err != nil {
+			s.failoverStream.SetErrorMessagef("cannot persist acknowledged destination activation: %v", err)
+			_ = s.failoverStream.Encode()
+			return
+		}
+	}
+
 	// run post hooks when active
 	s.hooks.RunPostWhenActive(s.getHookEnvMap(hookEnvMapParams{
 		isDryRunFailover: s.isDryRunFailover,
 		isPostFailover:   true,
 	}))
 
-	if !s.isDryRunFailover {
+	if !s.isDryRunFailover && !s.deferConfirmation {
 		s.confirmGossipNodesPostFailover()
 	}
 
 	if s.isDryRunFailover {
 		s.failoverStream.message.Voting = VotingResult{Status: "dry-run"}
+	} else if s.deferConfirmation {
+		s.failoverStream.message.Voting = VotingResult{Status: "pending", VoteAccount: passiveInfo.VoteAccount, Watermark: historyWatermark}
 	} else {
 		s.failoverStream.message.Voting, err = verifyVoting(s.ctx, s.solanaRPCClient, expectedActivePubkey, passiveInfo.VoteAccount, historyWatermark, s.monitorConfig.Voting)
 		if err != nil {
@@ -698,9 +726,14 @@ func (s *Server) handleFailoverStream(stream *quic.Stream) {
 	if renderErr != nil {
 		s.logger.Error("failed to render failover summary", "err", renderErr)
 	} else {
-		fmt.Println(style.RenderMessageString(strings.TrimLeft(rendered, "\n")))
+		fmt.Println(style.RenderMessageString(logging.Redact(strings.TrimLeft(rendered, "\n"))))
 	}
 	s.sendTerminalResult(stream)
+	if !s.isDryRunFailover && s.failoverStream.GetIsSuccessfullyCompleted() {
+		if err := s.transitionJournal.Mark("committed"); err != nil {
+			s.logger.Error("handoff completed but journal commit failed", "err", err)
+		}
+	}
 }
 
 // sendTerminalResult keeps the connection open until the peer consumes the final

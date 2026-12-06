@@ -24,6 +24,10 @@ import (
 
 // ClientConfig is the configuration for the failover client, client is always the active node
 type ClientConfig struct {
+	RequireDryRun     bool
+	TransitionJournal *TransitionJournal
+	DeferConfirmation bool
+
 	ServerName                     string
 	ServerAddress                  string
 	ActiveNodeInfo                 *NodeInfo
@@ -45,6 +49,10 @@ type ClientConfig struct {
 
 // Client is the failover client - an active node connects to a passive node server to handover as active
 type Client struct {
+	requireDryRun     bool
+	transitionJournal *TransitionJournal
+	deferConfirmation bool
+
 	Conn                           *quic.Conn
 	transport                      *quic.Transport
 	packetConn                     net.PacketConn
@@ -88,6 +96,9 @@ func NewClientFromConfig(config ClientConfig) (client *Client, err error) {
 	}
 
 	client = &Client{
+		requireDryRun:                  config.RequireDryRun,
+		transitionJournal:              config.TransitionJournal,
+		deferConfirmation:              config.DeferConfirmation,
 		logger:                         log.Default(),
 		ctx:                            ctx,
 		cancel:                         cancel,
@@ -347,6 +358,17 @@ func (c *Client) Start() (startErr error) {
 		c.setFailure("server rejected failover", fmt.Errorf("%s", rejection))
 		return
 	}
+	// Upstream lets the destination choose real/dry mode. The managed wrapper
+	// runs dry participants without role locks, so they must never join a real
+	// listener belonging to a concurrent operation on the same paired port.
+	if c.requireDryRun && !c.failoverStream.GetIsDryRunFailover() {
+		abortDestinationHandoff("dry run refused a real handover", fmt.Errorf("destination requested an identity mutation"))
+		return
+	}
+	if c.transitionJournal != nil && c.failoverStream.GetIsDryRunFailover() {
+		abortDestinationHandoff("real handover refused a dry-run destination", fmt.Errorf("negotiated mode does not match managed operation"))
+		return
+	}
 	if c.failoverStream.GetPassiveNodeInfo().Consensus != c.activeNodeInfo.Consensus {
 		c.setFailure("passive node consensus mode does not match active node", nil)
 		return
@@ -447,10 +469,25 @@ func (c *Client) Start() (startErr error) {
 		style.RenderPassiveString(constants.NodeRolePassive, false) +
 		style.RenderPinkString(" identity"))
 
+	var previousBackup os.FileInfo
+	if c.activeNodeInfo.IsNativeFiredancer && !c.failoverStream.GetIsDryRunFailover() {
+		previousBackup, err = os.Lstat(c.activeNodeInfo.OutgoingHistoryFile(false))
+		if err != nil && !os.IsNotExist(err) {
+			c.setFailure("cannot inspect native backup before demotion", err)
+			return
+		}
+	}
 	c.failoverStream.SetActiveNodeSetIdentityStartTime()
-	demotedAt := time.Now()
 
-	err = utils.RunIdentityCommand(c.failoverStream.GetActiveNodeInfo().SetIdentityCommand, c.failoverStream.GetIsDryRunFailover(), c.logger.GetLevel() <= log.DebugLevel)
+	if !c.failoverStream.GetIsDryRunFailover() {
+		if err := c.transitionJournal.BeginIdentity(c.activeNodeInfo.Identities.Passive.PubKey()); err != nil {
+			abortDestinationHandoff("cannot persist source identity intent", err)
+			return
+		}
+	}
+	commandCtx, commandCancel := context.WithTimeout(c.ctx, handoffTimeout(c.handoffTimeout))
+	err = utils.RunIdentityCommandContext(commandCtx, c.failoverStream.GetActiveNodeInfo().SetIdentityCommand, c.failoverStream.GetIsDryRunFailover(), c.logger.GetLevel() <= log.DebugLevel)
+	commandCancel()
 	if err != nil {
 		c.logger.Error("failed to set identity to passive", "err", err)
 		c.setFailure("failed to set identity to passive", err)
@@ -467,9 +504,15 @@ func (c *Client) Start() (startErr error) {
 			return
 		}
 	}
+	if !c.failoverStream.GetIsDryRunFailover() {
+		if err := c.transitionJournal.Mark("demoted"); err != nil {
+			abortDestinationHandoff("cannot persist acknowledged source demotion", err)
+			return
+		}
+	}
 	var snapshot *os.File
 	c.failoverStream.SetActiveNodeSyncVoteHistoryStartTime()
-	snapshot, err = c.activeNodeInfo.captureOutgoingHistory(c.failoverStream.GetIsDryRunFailover(), demotedAt)
+	snapshot, err = c.activeNodeInfo.captureOutgoingHistory(c.failoverStream.GetIsDryRunFailover(), previousBackup)
 	if err != nil {
 		abortDestinationHandoff("failed to capture outgoing vote history snapshot", err)
 		return
@@ -562,6 +605,12 @@ func (c *Client) Start() (startErr error) {
 		return
 	}
 
+	if !c.failoverStream.GetIsDryRunFailover() {
+		if err := c.transitionJournal.Mark("committed"); err != nil {
+			c.setFailure("handoff completed but journal commit failed", err)
+			return
+		}
+	}
 	c.logger.Info("failover complete")
 	completed = true
 
@@ -579,122 +628,41 @@ func (c *Client) Start() (startErr error) {
 // It polls getSlot() to detect when the slot changes and returns the new slot number,
 // which naturally gets us well within the first few milliseconds of the new slot
 // should get us in within the first 10ms of the next slot on average
-func (c *Client) waitUntilStartOfNextSlot() (newSlot uint64, err error) {
-	c.logger.Debug("waiting until start of next slot")
-
-	// Get the current slot number
-	currentSlot, err := c.solanaRPCClient.GetCurrentSlot()
+func (c *Client) waitUntilStartOfNextSlot() (uint64, error) {
+	ctx, cancel := context.WithTimeout(c.ctx, handoffTimeout(c.handoffTimeout))
+	defer cancel()
+	currentSlot, err := c.solanaRPCClient.GetLocalSlot(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get current slot: %w", err)
 	}
-
-	// Poll getSlot() to detect when the slot changes.
-	// getSlot() is a lightweight local RPC call so 10ms polling is cheap and gives
-	// ~5ms average detection lag vs ~25ms at the previous 50ms interval.
-	// On RPC error use a longer back-off to avoid hammering a struggling local node.
-	const (
-		pollInterval       = 10 * time.Millisecond
-		errorRetryInterval = 50 * time.Millisecond
-	)
 	for {
-		slot, err := c.solanaRPCClient.GetCurrentSlot()
-		if err != nil {
-			c.logger.Debug("failed to get slot, retrying", "err", err)
-			time.Sleep(errorRetryInterval)
-			continue
-		}
-
-		// Slot has changed, we're now in the next slot
-		if slot > currentSlot {
-			c.logger.Debug("slot transition detected, proceeding", "old_slot", currentSlot, "new_slot", slot)
+		slot, err := c.solanaRPCClient.GetLocalSlot(ctx)
+		if err == nil && slot > currentSlot {
 			return slot, nil
 		}
-
-		// Still in the same slot, continue polling
-		time.Sleep(pollInterval)
+		interval := 10 * time.Millisecond
+		if err != nil {
+			interval = 50 * time.Millisecond
+		}
+		if err := waitContext(ctx, interval); err != nil {
+			return 0, fmt.Errorf("waiting for local slot to advance from %d: %w", currentSlot, err)
+		}
 	}
 }
 
-// waitMinTimeToLeaderSlot waits until the next leader slot is at least the minimum time to leader slot
-func (c *Client) waitMinTimeToLeaderSlot() (err error) {
+// waitMinTimeToLeaderSlot retains the upstream next-leader calculation. Managed
+// operations perform the longer read-only wait before acquiring transition locks.
+func (c *Client) waitMinTimeToLeaderSlot() error {
+	if !c.waitMinTimeToLeaderSlotEnabled {
+		return nil
+	}
 	pubkey, err := solanago.PublicKeyFromBase58(c.activeNodeInfo.Identities.Active.PubKey())
 	if err != nil {
 		return fmt.Errorf("failed to parse active identity pubkey: %w", err)
 	}
-
-	if !c.waitMinTimeToLeaderSlotEnabled {
-		c.logger.Debug("min time to leader slot check disabled, skipping wait")
-		isOnSchedule, timeToNext, queryErr := c.solanaRPCClient.GetTimeToNextLeaderSlotForPubkey(pubkey)
-		if queryErr != nil {
-			c.logger.Warn("could not query next leader slot", "err", queryErr)
-		} else if !isOnSchedule {
-			c.logger.Info("not on leader schedule")
-		} else {
-			c.logger.Infof("next leader slot in %s", timeToNext.Round(time.Second))
-		}
-		return nil
-	}
-
-	c.logger.Debugf("ensuring next leader slot is at least %s in the future", c.minTimeToLeaderSlot.String())
-	sp := spinner.New().TitleStyle(style.SpinnerTitleStyle).Title(style.RenderPinkString("checking next leader slot..."))
-	maxRetries := 10
-	var calculatedTimeToNextLeaderSlot time.Duration
-	var isOnLeaderSchedule bool
-	sp.ActionWithErr(func(ctx context.Context) error {
-		sleepDuration := 2 * time.Second
-		remainingRetries := maxRetries
-		stringMinTimeToLeaderSlot := c.minTimeToLeaderSlot.Round(time.Second).String()
-
-		for {
-			onSchedule, timeToNextLeaderSlot, err := c.solanaRPCClient.GetTimeToNextLeaderSlotForPubkey(pubkey)
-			if err != nil {
-				if remainingRetries == 0 {
-					return fmt.Errorf("failed to get time to next leader slot: %w", err)
-				}
-				log.Debug("failed to get time to next leader slot", "err", err)
-				sp.Title(style.RenderErrorStringf(
-					"Failed to get time to next leader slot, retrying in %s (%d retries left): %s",
-					sleepDuration.String(),
-					remainingRetries,
-					err.Error(),
-				))
-				remainingRetries--
-				time.Sleep(sleepDuration)
-				continue
-			}
-
-			if !onSchedule {
-				sp.Title(style.RenderPinkString("not on leader schedule, skipping wait"))
-				return nil
-			}
-
-			isOnLeaderSchedule = true
-			stringTimeToNextLeaderSlot := timeToNextLeaderSlot.Round(time.Second).String()
-
-			if timeToNextLeaderSlot < c.minTimeToLeaderSlot {
-				sp.Title(style.RenderPinkString(fmt.Sprintf("next leader slot in %s, waiting for it before proceeding...", stringTimeToNextLeaderSlot)))
-				time.Sleep(sleepDuration)
-				continue
-			}
-
-			calculatedTimeToNextLeaderSlot = timeToNextLeaderSlot
-			sp.Title(style.RenderPinkString(fmt.Sprintf("next leader slot in %s > %s, proceeding...", stringTimeToNextLeaderSlot, stringMinTimeToLeaderSlot)))
-			return nil
-		}
-	})
-
-	err = sp.Run()
-	if err != nil {
-		return fmt.Errorf("failed to wait for next leader slot: %w", err)
-	}
-
-	if !isOnLeaderSchedule {
-		c.logger.Info("not on leader schedule")
-	} else {
-		c.logger.Infof("next leader slot in %s", calculatedTimeToNextLeaderSlot.Round(time.Second))
-	}
-
-	return nil
+	ctx, cancel := context.WithTimeout(c.ctx, 30*time.Minute)
+	defer cancel()
+	return WaitForLeaderWindow(ctx, c.solanaRPCClient, pubkey, c.minTimeToLeaderSlot, true)
 }
 
 // getEnvMap returns a map of environment variables to pass to the hooks
@@ -743,6 +711,8 @@ func (c *Client) getHookEnvMap(params hookEnvMapParams) (envMap map[string]strin
 // This allows the client to start independet of the server being ready to accept connections and latches
 // onto the server as soon as it is ready
 func (c *Client) connectToServer() error {
+	connectCtx, cancel := context.WithTimeout(c.ctx, handoffTimeout(c.handoffTimeout))
+	defer cancel()
 	sp := spinner.New().Title(style.RenderPinkString("waiting for ") +
 		style.RenderPassiveString(c.serverName, false) +
 		style.RenderPinkString(" at ") +
@@ -754,11 +724,13 @@ func (c *Client) connectToServer() error {
 
 		// Check immediately first, but give spinner a moment to render
 		select {
+		case <-connectCtx.Done():
+			return fmt.Errorf("peer connection was not established before the handoff deadline: %w", connectCtx.Err())
 		case <-spinnerCtx.Done():
 			return spinnerCtx.Err()
 		case <-time.After(100 * time.Millisecond):
 			// Small delay to let spinner render
-			if err := c.tryQUICConnection(); err == nil {
+			if err := c.tryQUICConnection(connectCtx); err == nil {
 				return nil
 			} else if isALPNMismatch(err) {
 				return fmt.Errorf("passive node rejected connection: incompatible wire protocol version — ensure both nodes run the same version of solana-validator-failover: %w", err)
@@ -767,11 +739,13 @@ func (c *Client) connectToServer() error {
 
 		for {
 			select {
+			case <-connectCtx.Done():
+				return fmt.Errorf("peer connection was not established before the handoff deadline: %w", connectCtx.Err())
 			case <-spinnerCtx.Done():
 				return spinnerCtx.Err()
 			case <-ticker.C:
 				// Try the actual QUIC connection
-				if err := c.tryQUICConnection(); err == nil {
+				if err := c.tryQUICConnection(connectCtx); err == nil {
 					return nil
 				} else if isALPNMismatch(err) {
 					return fmt.Errorf("passive node rejected connection: incompatible wire protocol version — ensure both nodes run the same version of solana-validator-failover: %w", err)
@@ -786,7 +760,7 @@ func (c *Client) connectToServer() error {
 // tryQUICConnection attempts the actual QUIC connection that will be used.
 // It uses a basicPacketConn wrapper to avoid quic-go's OOB (recvmsg/sendmsg)
 // optimizations that fail on virtual network interfaces like Tailscale/WireGuard.
-func (c *Client) tryQUICConnection() error {
+func (c *Client) tryQUICConnection(ctx context.Context) error {
 	udpAddr, err := net.ResolveUDPAddr("udp4", c.serverAddress)
 	if err != nil {
 		c.logger.Debug("failed to resolve server address", "err", err, "address", c.serverAddress)
@@ -809,7 +783,7 @@ func (c *Client) tryQUICConnection() error {
 		}
 	}
 
-	conn, err := tr.Dial(c.ctx, udpAddr, quicTLSConfig, nil)
+	conn, err := tr.Dial(ctx, udpAddr, quicTLSConfig, nil)
 	if err != nil {
 		tr.Close()
 		_ = wrapped.Close()

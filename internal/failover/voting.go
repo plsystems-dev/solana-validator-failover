@@ -90,3 +90,9 @@ func verifyVoting(ctx context.Context, client solana.ClientInterface, identity, 
 		}
 	}
 }
+
+// VerifyVoting exposes the existing read-only confirmation to the managed
+// wrapper, which runs it only after committing and releasing both role locks.
+func VerifyVoting(ctx context.Context, client solana.ClientInterface, identity, voteAccount string, watermark uint64, cfg VotingConfig) (VotingResult, error) {
+	return verifyVoting(ctx, client, identity, voteAccount, watermark, cfg)
+}

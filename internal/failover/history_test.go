@@ -110,37 +110,41 @@ func TestRepeatedNativeDemotionCapturesLatestHistory(t *testing.T) {
 }
 
 func TestCaptureOutgoingHistoryFreshness(t *testing.T) {
-	demotedAt := time.Unix(1700000000, 0)
-	for _, tc := range []struct {
-		name           string
-		native, dryRun bool
-		modified       time.Time
-		wantErr        bool
-	}{
-		{"native fresh backup", true, false, demotedAt.Add(time.Second), false},
-		{"native backup at demotion", true, false, demotedAt, false},
-		{"native stale backup", true, false, demotedAt.Add(-time.Second), true},
-		{"native dry run uses existing live history", true, true, demotedAt.Add(-time.Hour), false},
-		{"agave uses existing live history", false, false, demotedAt.Add(-time.Hour), false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			n := NodeInfo{IsNativeFiredancer: tc.native, VoteHistoryFile: filepath.Join(t.TempDir(), "history.bin")}
+	for _, scenario := range []string{"new-backup", "replaced-backup", "old-backup", "live-not-rotated", "missing-backup", "dry-run", "agave"} {
+		t.Run(scenario, func(t *testing.T) {
+			n := NodeInfo{IsNativeFiredancer: scenario != "agave", VoteHistoryFile: filepath.Join(t.TempDir(), "history.bin")}
 			data, identity := signedHistory(t, nil, 100)
-			path := n.OutgoingHistoryFile(tc.dryRun)
-			require.NoError(t, os.WriteFile(path, data, 0600))
-			require.NoError(t, os.Chtimes(path, tc.modified, tc.modified))
-			snapshot, err := n.captureOutgoingHistory(tc.dryRun, demotedAt)
-			if tc.wantErr {
-				require.ErrorContains(t, err, "refusing stale vote history")
+			require.NoError(t, os.WriteFile(n.VoteHistoryFile, data, 0600))
+			// Coarse/stale mtime on a freshly rotated inode is valid. Freshness
+			// is established by the acknowledged native rename, not wall time.
+			old := time.Now().Add(-time.Hour)
+			require.NoError(t, os.Chtimes(n.VoteHistoryFile, old, old))
+			backup := n.VoteHistoryFile + ".bak"
+			var previous os.FileInfo
+			if scenario == "replaced-backup" || scenario == "old-backup" {
+				require.NoError(t, os.WriteFile(backup, data, 0600))
+				var err error
+				previous, err = os.Lstat(backup)
+				require.NoError(t, err)
+			}
+			switch scenario {
+			case "new-backup", "replaced-backup":
+				require.NoError(t, os.Rename(n.VoteHistoryFile, backup))
+			case "old-backup", "missing-backup":
+				require.NoError(t, os.Remove(n.VoteHistoryFile))
+			}
+			snapshot, err := n.captureOutgoingHistory(scenario == "dry-run", previous)
+			if scenario == "old-backup" || scenario == "live-not-rotated" || scenario == "missing-backup" {
+				require.Error(t, err)
 				require.Nil(t, snapshot)
 				return
 			}
 			require.NoError(t, err)
 			defer os.Remove(snapshot.Name())
 			defer snapshot.Close()
-			got, err := readHistoryWatermark(snapshot, identity)
+			watermark, err := readHistoryWatermark(snapshot, identity)
 			require.NoError(t, err)
-			require.Equal(t, uint64(100), got)
+			require.Equal(t, uint64(100), watermark)
 		})
 	}
 }

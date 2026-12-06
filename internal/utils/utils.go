@@ -158,41 +158,6 @@ func RemoveFile(path string) error {
 	return os.Remove(path)
 }
 
-// RunCommandParams represents the parameters for running a command
-type RunCommandParams struct {
-	CommandSlice []string
-	DryRun       bool
-	LogDebug     bool
-}
-
-// RunCommand runs a command and returns the output
-func RunCommand(params RunCommandParams) error {
-	if params.DryRun {
-		log.Debugf("dry run: %s", strings.Join(params.CommandSlice, " "))
-		return nil
-	}
-
-	// don't use up cycles unless we need to so that commands run faster
-	if params.LogDebug {
-		log.Debug("running command", "command", strings.Join(params.CommandSlice, " "))
-	}
-
-	cmd := exec.Command(params.CommandSlice[0], params.CommandSlice[1:]...)
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		log.Error("command failed",
-			"command", strings.Join(params.CommandSlice, " "),
-			"output", string(output),
-			"err", err,
-		)
-		return err
-	}
-
-	log.Debugf("output: %s", string(output))
-	return nil
-}
-
 // FileSize returns the size of the file
 func FileSize(path string) int64 {
 	info, err := os.Stat(path)

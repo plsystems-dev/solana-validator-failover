@@ -1,11 +1,18 @@
 package logging
 
 import (
+	"os"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/log"
 )
+
+// Install before constructors copy the global logger into component loggers,
+// including config loading failures that happen before Configure is called.
+func init() {
+	log.SetOutput(NewRedactingWriter(os.Stderr))
+}
 
 var logFormatters = map[string]log.Formatter{
 	"text":   log.TextFormatter,

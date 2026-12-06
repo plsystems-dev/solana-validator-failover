@@ -1,8 +1,10 @@
 package utils
 
 import (
+	"context"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -64,9 +66,18 @@ func CommandArgs(command string) ([]string, error) {
 
 // RunIdentityCommand uses the same argument parser as handoff preflight.
 func RunIdentityCommand(command string, dryRun, debug bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return RunIdentityCommandContext(ctx, command, dryRun, debug)
+}
+
+// RunIdentityCommandContext bounds the admin client and its child processes. A
+// timed-out request may still be pending inside the validator; callers must keep
+// their transition marker until the result is known or the validator is fenced.
+func RunIdentityCommandContext(ctx context.Context, command string, dryRun, debug bool) error {
 	args, err := CommandArgs(command)
 	if err != nil {
 		return err
 	}
-	return RunCommand(RunCommandParams{CommandSlice: args, DryRun: dryRun, LogDebug: debug})
+	return RunCommand(RunCommandParams{Context: ctx, CommandSlice: args, DryRun: dryRun, LogDebug: debug})
 }

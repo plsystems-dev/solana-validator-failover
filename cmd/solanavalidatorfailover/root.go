@@ -52,8 +52,6 @@ func Execute() {
 	// update check flag
 	rootCmd.PersistentFlags().BoolVarP(&noUpdateCheck, "no-update-check", "n", false, "skip update check")
 
-	updateCh = updater.StartBackgroundCheck(constants.AppVersion)
-
 	// execute
 	if err := rootCmd.Execute(); err != nil {
 		log.Fatal("command failed", "err", err)
@@ -61,6 +59,8 @@ func Execute() {
 }
 
 func init() {
+	// Cobra prints returned errors separately from the structured logger.
+	rootCmd.SetErr(logging.NewRedactingWriter(os.Stderr))
 	// Suppress quic-go's UDP receive buffer size warning — informational only,
 	// doesn't affect functionality. See https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes
 	os.Setenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING", "true") //nolint:errcheck
@@ -82,6 +82,7 @@ func persistentPreRun(cmd *cobra.Command, args []string) error {
 	}
 
 	if checkUpdate {
+		updateCh = updater.StartBackgroundCheck(constants.AppVersion)
 		updater.PrintWarningIfAvailable(updateCh)
 	}
 

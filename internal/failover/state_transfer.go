@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
-	"time"
 
 	"github.com/charmbracelet/log"
 )
@@ -109,12 +108,13 @@ func validateHistoryDirectories(importFile, exportFile string) error {
 // captureStateFile takes a private snapshot and checks that the source did not
 // change during capture. Open descriptors survive Firedancer's path renames.
 func captureStateFile(path string) (*os.File, error) {
-	return captureStateFileModifiedSince(path, time.Time{})
+	return captureStateFileReplacing(path, nil)
 }
 
-// captureStateFileModifiedSince checks freshness on the opened source before
-// copying it, so a backup from an earlier demotion cannot be transferred.
-func captureStateFileModifiedSince(path string, earliest time.Time) (*os.File, error) {
+// captureStateFileReplacing verifies the opened file is not the backup from
+// an earlier demotion. Inode identity avoids comparing coarse filesystem time
+// against a nanosecond wall clock during fast native switches.
+func captureStateFileReplacing(path string, previous os.FileInfo) (*os.File, error) {
 	source, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -127,9 +127,10 @@ func captureStateFileModifiedSince(path string, earliest time.Time) (*os.File, e
 	if !before.Mode().IsRegular() || before.Size() <= 0 {
 		return nil, fmt.Errorf("vote history must be a nonempty regular file: %s", path)
 	}
-	if !earliest.IsZero() && before.ModTime().Before(earliest) {
-		return nil, fmt.Errorf("refusing stale vote history %s: last modified %s, before demotion started at %s", path, before.ModTime().UTC().Format(time.RFC3339Nano), earliest.UTC().Format(time.RFC3339Nano))
+	if previous != nil && os.SameFile(previous, before) {
+		return nil, fmt.Errorf("refusing stale vote history %s: previous backup was not replaced", path)
 	}
+
 	snapshot, err := os.CreateTemp("", "solana-validator-failover-history-*")
 	if err != nil {
 		return nil, err

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"time"
 
 	solanago "github.com/solana-foundation/solana-go/v2"
 )
@@ -157,9 +156,14 @@ func (n NodeInfo) OutgoingHistoryFile(dryRun bool) string {
 	return n.VoteHistoryFile
 }
 
-func (n NodeInfo) captureOutgoingHistory(dryRun bool, demotedAt time.Time) (*os.File, error) {
+func (n NodeInfo) captureOutgoingHistory(dryRun bool, previousBackup os.FileInfo) (*os.File, error) {
 	if n.IsNativeFiredancer && !dryRun {
-		return captureStateFileModifiedSince(n.OutgoingHistoryFile(false), demotedAt)
+		// Native 26.10.3+ renames the old identity's live export to .bak
+		// before acknowledging the switch. Both parts of that rotation matter.
+		if _, err := os.Lstat(n.VoteHistoryFile); !os.IsNotExist(err) {
+			return nil, fmt.Errorf("refusing stale vote history: native live export was not rotated: %v", err)
+		}
+		return captureStateFileReplacing(n.OutgoingHistoryFile(false), previousBackup)
 	}
 	return captureStateFile(n.OutgoingHistoryFile(dryRun))
 }

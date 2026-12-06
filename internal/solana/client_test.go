@@ -679,11 +679,11 @@ func TestNode_Refresh_NodeNotFound(t *testing.T) {
 
 func TestGossipClient_GetCurrentSlot_Success(t *testing.T) {
 	// Create test client with mocks
-	client, _, networkMock := createTestClient()
+	client, localMock, networkMock := createTestClient()
 
 	// Setup mock expectations
 	expectedSlot := uint64(123456789)
-	networkMock.On("GetSlot", mock.Anything, rpc.CommitmentConfirmed).Return(expectedSlot, nil)
+	localMock.On("GetSlot", mock.Anything, rpc.CommitmentConfirmed).Return(expectedSlot, nil)
 
 	// Test the function
 	slot, err := client.GetCurrentSlot()
@@ -692,15 +692,16 @@ func TestGossipClient_GetCurrentSlot_Success(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, expectedSlot, slot)
 
-	networkMock.AssertExpectations(t)
+	localMock.AssertExpectations(t)
+	networkMock.AssertNotCalled(t, "GetSlot", mock.Anything, mock.Anything)
 }
 
 func TestGossipClient_GetCurrentSlot_RPCError(t *testing.T) {
 	// Create test client with mocks
-	client, _, networkMock := createTestClient()
+	client, localMock, networkMock := createTestClient()
 
 	// Setup mock expectations
-	networkMock.On("GetSlot", mock.Anything, rpc.CommitmentConfirmed).Return(uint64(0), errors.New("RPC connection failed"))
+	localMock.On("GetSlot", mock.Anything, rpc.CommitmentConfirmed).Return(uint64(0), errors.New("RPC connection failed"))
 
 	// Test the function
 	slot, err := client.GetCurrentSlot()
@@ -710,10 +711,11 @@ func TestGossipClient_GetCurrentSlot_RPCError(t *testing.T) {
 	assert.Equal(t, uint64(0), slot)
 	assert.Contains(t, err.Error(), "RPC connection failed")
 
-	networkMock.AssertExpectations(t)
+	localMock.AssertExpectations(t)
+	networkMock.AssertNotCalled(t, "GetSlot", mock.Anything, mock.Anything)
 }
 
-func TestGossipClient_GetCurrentSlot_UsesOrderedClusterRPCFallback(t *testing.T) {
+func TestGossipClient_GetCurrentSlotContext_UsesOrderedClusterRPCFallback(t *testing.T) {
 	client, _, firstRPC := createTestClient()
 	secondRPC := &MockRPCClient{}
 	thirdRPC := &MockRPCClient{}
@@ -722,7 +724,7 @@ func TestGossipClient_GetCurrentSlot_UsesOrderedClusterRPCFallback(t *testing.T)
 	firstRPC.On("GetSlot", mock.Anything, rpc.CommitmentConfirmed).Return(uint64(0), errors.New("primary unavailable"))
 	secondRPC.On("GetSlot", mock.Anything, rpc.CommitmentConfirmed).Return(uint64(123), nil)
 
-	slot, err := client.GetCurrentSlot()
+	slot, err := client.GetCurrentSlotContext(context.Background())
 
 	require.NoError(t, err)
 	assert.Equal(t, uint64(123), slot)
@@ -766,7 +768,7 @@ func TestNetworkRPCAttemptContext_BoundsBackgroundContext(t *testing.T) {
 	assert.LessOrEqual(t, remaining, networkRPCAttemptTimeout)
 }
 
-func TestGossipClient_GetCurrentSlot_ReportsExhaustedClusterRPCs(t *testing.T) {
+func TestGossipClient_GetCurrentSlotContext_ReportsExhaustedClusterRPCs(t *testing.T) {
 	client, _, firstRPC := createTestClient()
 	secondRPC := &MockRPCClient{}
 	client.networkRPCClients = []RPCClientInterface{firstRPC, secondRPC}
@@ -774,7 +776,7 @@ func TestGossipClient_GetCurrentSlot_ReportsExhaustedClusterRPCs(t *testing.T) {
 	firstRPC.On("GetSlot", mock.Anything, rpc.CommitmentConfirmed).Return(uint64(0), errors.New("primary unavailable"))
 	secondRPC.On("GetSlot", mock.Anything, rpc.CommitmentConfirmed).Return(uint64(0), errors.New("secondary unavailable"))
 
-	_, err := client.GetCurrentSlot()
+	_, err := client.GetCurrentSlotContext(context.Background())
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "all cluster RPC endpoints failed")
@@ -967,10 +969,10 @@ func BenchmarkGossipClient_NodeFromPubkey(b *testing.B) {
 }
 
 func BenchmarkGossipClient_GetCurrentSlot(b *testing.B) {
-	client, _, networkMock := createTestClient()
+	client, localMock, _ := createTestClient()
 	expectedSlot := uint64(123456789)
 
-	networkMock.On("GetSlot", mock.Anything, rpc.CommitmentConfirmed).Return(expectedSlot, nil)
+	localMock.On("GetSlot", mock.Anything, rpc.CommitmentConfirmed).Return(expectedSlot, nil)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
